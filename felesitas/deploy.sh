@@ -127,7 +127,22 @@ STEP="DBバックアップ"
 log "$STEP"
 LABEL="$(as_app "git describe --tags --always $SHA" | tr '/' '-')"
 BACKUP_FILE="$BACKUP_DIR/mastodon-before-$LABEL-$(date +%Y%m%d%H%M).dump"
-sudo -u postgres pg_dump -Fc -f "/tmp/$(basename "$BACKUP_FILE")" "$DB_NAME"
+# 本番は20分ほどかかるので、30秒ごとに経過と書き出した量を出す
+DUMP_TMP="/tmp/$(basename "$BACKUP_FILE")"
+DB_SIZE="$(sudo -u postgres psql -Atc "select pg_size_pretty(pg_database_size('$DB_NAME'))" 2>/dev/null || echo '?')"
+echo "DBの大きさ: $DB_SIZE(書き出しは圧縮されるので、これより小さくなります)"
+DUMP_START=$SECONDS
+sudo -u postgres pg_dump -Fc -f "$DUMP_TMP" "$DB_NAME" &
+DUMP_PID=$!
+while kill -0 "$DUMP_PID" 2>/dev/null; do
+  sleep 30
+  kill -0 "$DUMP_PID" 2>/dev/null || break
+  printf '  バックアップ中: %d分%02d秒経過、%s 書き出し済み\n' \
+    $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60)) \
+    "$(du -h "$DUMP_TMP" 2>/dev/null | cut -f1)"
+done
+wait "$DUMP_PID"
+printf '  バックアップ完了: %d分%02d秒\n' $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60))
 mv "/tmp/$(basename "$BACKUP_FILE")" "$BACKUP_FILE"
 ls -lh "$BACKUP_FILE"
 # 古いものは BACKUP_KEEP 個だけ残す
@@ -186,17 +201,24 @@ done
 
 DOMAIN="$(grep '^LOCAL_DOMAIN=' "$ENV_FILE" | cut -d= -f2)"
 EXPECTED="$(as_app "git show $SHA:lib/mastodon/version.rb" | awk '/def (major|minor|patch)$/{getline; gsub(/ /,""); v=v (v?".":"") $0} END{print v}')"
+# /api/v2/instance はサーバー内で3分ほどキャッシュされ、再起動の直後は前の版を返すことがある。
+# 期待の版になるまで最大4分待つ(2026-12-03、5.0.0の本番で誤って失敗扱いになったため)
 VERSION=""
-for _ in $(seq 1 30); do
+CHECK_START=$SECONDS
+while :; do
   VERSION="$(curl -fsS -H "Host: $DOMAIN" -H 'X-Forwarded-Proto: https' \
     "http://127.0.0.1:3000/api/v2/instance?nocache=$RANDOM" 2>/dev/null \
     | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)" || true
-  [[ -n "$VERSION" ]] && break
+  [[ "$VERSION" == "$EXPECTED"* ]] && break
+  (( SECONDS - CHECK_START < 240 )) || break
+  if (( (SECONDS - CHECK_START) % 30 < 5 )); then
+    echo "  待っています(${VERSION:-応答なし}、キャッシュが切れるまで最大4分): $((SECONDS - CHECK_START))秒"
+  fi
   sleep 5
 done
 echo "期待: $EXPECTED / 実際: ${VERSION:-(応答なし)}"
 [[ "$VERSION" == "$EXPECTED"* ]] || { echo "版が一致しません"; false; }
 
 trap - ERR
-log "完了: $PREV_SHA → $SHA ($LABEL)"
+log "完了: $PREV_SHA → $SHA ($LABEL)、全体 $((SECONDS / 60))分$((SECONDS % 60))秒"
 echo "バックアップ: $BACKUP_FILE"

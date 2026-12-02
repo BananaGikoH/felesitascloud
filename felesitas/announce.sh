@@ -19,7 +19,9 @@ if [[ -z "${TOKEN:-}" ]]; then
 fi
 
 if [[ -z "${TEXT:-}" ]]; then
-  AFTER="$(curl -fsS "https://$DOMAIN/api/v2/instance" | jq -r .version)"
+  # 版の応答はnginxでもキャッシュされるので、クエリを毎回変える
+  # (サーバー内のキャッシュは、deploy.sh が新しい版になるまで待ってから終わるので新しい)
+  AFTER="$(curl -fsS "https://$DOMAIN/api/v2/instance?nocache=$RANDOM" | jq -r .version)"
   echo "前: $BEFORE / 後: $AFTER"
   if [[ -z "$AFTER" || "$AFTER" == "$BEFORE" ]]; then
     echo "版は変わっていないので投稿しません"
