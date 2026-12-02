@@ -84,7 +84,8 @@ fi
 
 STEP="事前チェック: Ruby"
 RUBY_VER="$(as_app "git show $SHA:.ruby-version" | tr -d '[:space:]')"
-if as_app "rbenv versions --bare" | grep -qx "$RUBY_VER"; then
+# 「rbenv versions | grep -q」は pipefail のもとで「無い」と誤判定しうるので、実物を直接見る
+if as_app "test -x ~/.rbenv/versions/$RUBY_VER/bin/ruby"; then
   echo "Ruby $RUBY_VER: あり"
 else
   log "Ruby $RUBY_VER を入れます(数分かかります)"
@@ -101,6 +102,17 @@ if [[ -n "$NODE_NEED" && "$NODE_HAVE" -lt "$NODE_NEED" ]]; then
 fi
 echo "Node.js $NODE_HAVE: OK(要件 >=${NODE_NEED:-?})"
 corepack enable
+
+STEP="事前チェック: Redis"
+# 必要な版は公式の README(「- **Redis** 7.2+」)から読む
+REDIS_NEED="$(as_app "git show $SHA:README.md" | sed -n 's/.*\*\*Redis\*\* \([0-9.]*\)+.*/\1/p')"
+REDIS_HAVE="$(redis-cli -h 127.0.0.1 info server 2>/dev/null | tr -d '\r' | sed -n 's/^redis_version://p' || true)"
+[[ -n "$REDIS_HAVE" ]] || REDIS_HAVE="$(redis-server --version | sed -n 's/.* v=\([0-9.]*\).*/\1/p')"
+if [[ -n "$REDIS_NEED" && -n "$REDIS_HAVE" && "$(printf '%s\n%s\n' "$REDIS_NEED" "$REDIS_HAVE" | sort -V | head -n1)" != "$REDIS_NEED" ]]; then
+  echo "Redis $REDIS_NEED 以上が要ります(今は $REDIS_HAVE)。Redisを上げてから、もう一度実行してください"
+  exit 1
+fi
+echo "Redis ${REDIS_HAVE:-?}: OK(要件 >=${REDIS_NEED:-?})"
 
 STEP="事前チェック: 空き容量"
 FREE_GB="$(df -BG --output=avail / | tail -1 | tr -dc '0-9')"
@@ -137,7 +149,7 @@ as_app "yarn install --immutable"
 STEP="db:migrate(post-deploy以外)"
 log "$STEP"
 MIGRATED=1
-as_app "SKIP_POST_DEPLOY_MIGRATIONS=true bundle exec rails db:migrate"
+as_app "SKIP_POST_DEPLOYMENT_MIGRATIONS=true bundle exec rails db:migrate"
 
 STEP="assets:precompile"
 log "$STEP"
