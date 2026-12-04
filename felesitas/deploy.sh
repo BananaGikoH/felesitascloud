@@ -4,6 +4,7 @@
 # 対象のCT(aeronavis / 本番)のrootで動かす。CIからは次の形で流す:
 #   ssh root@<host> 'bash -s' -- <ref> < felesitas/deploy.sh
 # <ref> はフォークのブランチ名・タグ・コミット(既定: felesitas)。
+# 2つ目に --backup を付けると、DBの変更が無くても必ずバックアップを取る。
 #
 # 手順: 事前チェック → DBバックアップ → checkout → bundle → yarn
 #       → db:migrate(post-deploy以外) → assets:precompile → 再起動
@@ -13,6 +14,7 @@
 set -Eeuo pipefail
 
 REF="${1:-felesitas}"
+FORCE_BACKUP="${2:-}"
 FORK_URL="https://github.com/BananaGikoH/felesitascloud.git"
 FORK_REPO="BananaGikoH/felesitascloud"
 APP_USER="mastodon"
@@ -49,9 +51,13 @@ on_error() {
     echo "  systemctl restart mastodon-web mastodon-sidekiq ${STREAMING_UNITS:-mastodon-streaming@4000}"
     if [[ -n "$MIGRATED" ]]; then
       echo
-      echo "※ db:migrate が走ったあとです。DBも戻す場合はバックアップから:"
-      echo "  systemctl stop mastodon-web mastodon-sidekiq ${STREAMING_UNITS:-mastodon-streaming@4000}"
-      echo "  sudo -u postgres pg_restore --clean --if-exists -d $DB_NAME $BACKUP_FILE"
+      if [[ -n "$BACKUP_FILE" ]]; then
+        echo "※ db:migrate が走ったあとです。DBも戻す場合はバックアップから:"
+        echo "  systemctl stop mastodon-web mastodon-sidekiq ${STREAMING_UNITS:-mastodon-streaming@4000}"
+        echo "  sudo -u postgres pg_restore --clean --if-exists -d $DB_NAME $BACKUP_FILE"
+      else
+        echo "※ DBの形の変更が無かったため、今回はバックアップを取っていません(DBは変わっていないはずです)"
+      fi
     fi
   fi
   exit "$code"
@@ -126,27 +132,47 @@ STREAMING_UNITS="${STREAMING_UNITS:-mastodon-streaming@4000}"
 STEP="DBバックアップ"
 log "$STEP"
 LABEL="$(as_app "git describe --tags --always $SHA" | tr '/' '-')"
-BACKUP_FILE="$BACKUP_DIR/mastodon-before-$LABEL-$(date +%Y%m%d%H%M).dump"
-# 本番は20分ほどかかるので、30秒ごとに経過と書き出した量を出す
-DUMP_TMP="/tmp/$(basename "$BACKUP_FILE")"
-DB_SIZE="$(sudo -u postgres psql -Atc "select pg_size_pretty(pg_database_size('$DB_NAME'))" 2>/dev/null || echo '?')"
-echo "DBの大きさ: $DB_SIZE(書き出しは圧縮されるので、これより小さくなります)"
-DUMP_START=$SECONDS
-sudo -u postgres pg_dump -Fc -f "$DUMP_TMP" "$DB_NAME" &
-DUMP_PID=$!
-while kill -0 "$DUMP_PID" 2>/dev/null; do
-  sleep 30
-  kill -0 "$DUMP_PID" 2>/dev/null || break
-  printf '  バックアップ中: %d分%02d秒経過、%s 書き出し済み\n' \
-    $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60)) \
-    "$(du -h "$DUMP_TMP" 2>/dev/null | cut -f1)"
-done
-wait "$DUMP_PID"
-printf '  バックアップ完了: %d分%02d秒\n' $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60))
-mv "/tmp/$(basename "$BACKUP_FILE")" "$BACKUP_FILE"
-ls -lh "$BACKUP_FILE"
-# 古いものは BACKUP_KEEP 個だけ残す
-ls -1t "$BACKUP_DIR"/mastodon-before-*.dump 2>/dev/null | tail -n +$((BACKUP_KEEP + 1)) | xargs -r rm -v
+# DBの形が変わらない反映(db/ に差が無く、今のDBに未適用のmigrationも無い)なら、
+# 20分ほどかかるバックアップを飛ばす(2026-12-05、本人)。--backup で必ず取る
+NEED_BACKUP=1
+if [[ "$FORCE_BACKUP" != "--backup" ]] && as_app "git diff --quiet $PREV_SHA $SHA -- db/"; then
+  # 調べられなかった時は、取る方に倒す
+  if MIGRATE_STATUS="$(as_app "bundle exec rails db:migrate:status" 2>/dev/null)"; then
+    PENDING="$(grep -cE '^[[:space:]]*down' <<<"$MIGRATE_STATUS" || true)"
+  else
+    PENDING="?(調べられませんでした)"
+  fi
+  if [[ "$PENDING" == "0" ]]; then
+    NEED_BACKUP=""
+  else
+    echo "今のDBに未適用のmigrationがあります: $PENDING 件"
+  fi
+fi
+if [[ -z "$NEED_BACKUP" ]]; then
+  echo "db/ に変更が無く、未適用のmigrationも無いので、バックアップは飛ばします(必ず取るなら --backup)"
+else
+  BACKUP_FILE="$BACKUP_DIR/mastodon-before-$LABEL-$(date +%Y%m%d%H%M).dump"
+  # 本番は20分ほどかかるので、30秒ごとに経過と書き出した量を出す
+  DUMP_TMP="/tmp/$(basename "$BACKUP_FILE")"
+  DB_SIZE="$(sudo -u postgres psql -Atc "select pg_size_pretty(pg_database_size('$DB_NAME'))" 2>/dev/null || echo '?')"
+  echo "DBの大きさ: $DB_SIZE(書き出しは圧縮されるので、これより小さくなります)"
+  DUMP_START=$SECONDS
+  sudo -u postgres pg_dump -Fc -f "$DUMP_TMP" "$DB_NAME" &
+  DUMP_PID=$!
+  while kill -0 "$DUMP_PID" 2>/dev/null; do
+    sleep 30
+    kill -0 "$DUMP_PID" 2>/dev/null || break
+    printf '  バックアップ中: %d分%02d秒経過、%s 書き出し済み\n' \
+      $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60)) \
+      "$(du -h "$DUMP_TMP" 2>/dev/null | cut -f1)"
+  done
+  wait "$DUMP_PID"
+  printf '  バックアップ完了: %d分%02d秒\n' $(((SECONDS - DUMP_START) / 60)) $(((SECONDS - DUMP_START) % 60))
+  mv "/tmp/$(basename "$BACKUP_FILE")" "$BACKUP_FILE"
+  ls -lh "$BACKUP_FILE"
+  # 古いものは BACKUP_KEEP 個だけ残す
+  ls -1t "$BACKUP_DIR"/mastodon-before-*.dump 2>/dev/null | tail -n +$((BACKUP_KEEP + 1)) | xargs -r rm -v
+fi
 
 # ---------------------------------------------------------------
 STEP="checkout"
@@ -221,4 +247,4 @@ echo "期待: $EXPECTED / 実際: ${VERSION:-(応答なし)}"
 
 trap - ERR
 log "完了: $PREV_SHA → $SHA ($LABEL)、全体 $((SECONDS / 60))分$((SECONDS % 60))秒"
-echo "バックアップ: $BACKUP_FILE"
+echo "バックアップ: ${BACKUP_FILE:-(DBの変更が無いため取っていません)}"
