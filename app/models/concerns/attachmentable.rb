@@ -6,7 +6,8 @@ module Attachmentable
   extend ActiveSupport::Concern
 
   MAX_MATRIX_LIMIT = 33_177_600 # 7680x4320px or approx. 847MB in RAM
-  GIF_MATRIX_LIMIT = 921_600    # 1280x720px
+  GIF_MATRIX_LIMIT = 2_073_600  # 1920x1080px (felesitas: upstream is 921_600 = 1280x720px)
+  ACCOUNT_GIF_MATRIX_LIMIT = 4_194_304 # 2048x2048px (felesitas: avatars/headers are resized, so allow larger GIFs)
 
   # For some file extensions, there exist different content
   # type variants, and browsers often send the wrong one,
@@ -55,7 +56,9 @@ module Attachmentable
     width, height = FastImage.size(attachment.queued_for_write[:original].path)
     return unless width.present? && height.present?
 
-    if attachment.content_type == 'image/gif' && width * height > GIF_MATRIX_LIMIT
+    gif_limit = is_a?(Account) ? ACCOUNT_GIF_MATRIX_LIMIT : GIF_MATRIX_LIMIT
+
+    if attachment.content_type == 'image/gif' && width * height > gif_limit
       raise Mastodon::DimensionsValidationError, "#{width}x#{height} GIF files are not supported"
     elsif width * height > MAX_MATRIX_LIMIT
       raise Mastodon::DimensionsValidationError, "#{width}x#{height} images are not supported"
